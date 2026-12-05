@@ -29,6 +29,8 @@
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <d3dcompiler.h>
+#include <dwmapi.h>
+#include <algorithm>
 #include <wrl/client.h>
 #include <atomic>
 #include <thread>
@@ -38,6 +40,7 @@
 #include <cwchar>
 
 #pragma comment(lib, "d3d11.lib")
+#pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3dcompiler.lib")
 #pragma comment(lib, "user32.lib")
@@ -59,6 +62,8 @@ struct Settings {
     std::atomic<int>  quality{1};     // 0 = fast (8-bit), 1 = high (16-bit float)
     std::atomic<int>  rate{1};        // 1 = every refresh, 2 = half, 3 = third
     std::atomic<bool> enabled{true};
+    std::atomic<bool> autoPause{false}; // fully stop (zero cost) while a fullscreen game is in front
+    std::atomic<bool> focusOnly{true};  // blur only the active window + the cursor
 };
 static Settings g;
 static std::atomic<bool> g_quit{false};
@@ -74,6 +79,8 @@ static void LoadCfg() {
     g.quality  = GetPrivateProfileIntW(L"mb", L"quality", 1, g_ini);
     g.rate     = GetPrivateProfileIntW(L"mb", L"rate", 1, g_ini);
     g.enabled  = GetPrivateProfileIntW(L"mb", L"enabled", 1, g_ini) != 0;
+    g.autoPause = GetPrivateProfileIntW(L"mb", L"autopause", 0, g_ini) != 0;
+    g.focusOnly = GetPrivateProfileIntW(L"mb", L"focusonly", 1, g_ini) != 0;
     if (g.strength < 0) g.strength = 0;
     if (g.strength > 95) g.strength = 95;
     if (g.quality < 0 || g.quality > 1) g.quality = 1;
@@ -85,6 +92,8 @@ static void SaveCfg() {
     swprintf(b, 16, L"%d", g.quality.load());  WritePrivateProfileStringW(L"mb", L"quality", b, g_ini);
     swprintf(b, 16, L"%d", g.rate.load());     WritePrivateProfileStringW(L"mb", L"rate", b, g_ini);
     swprintf(b, 16, L"%d", g.enabled.load() ? 1 : 0); WritePrivateProfileStringW(L"mb", L"enabled", b, g_ini);
+    swprintf(b, 16, L"%d", g.autoPause.load() ? 1 : 0); WritePrivateProfileStringW(L"mb", L"autopause", b, g_ini);
+    swprintf(b, 16, L"%d", g.focusOnly.load() ? 1 : 0); WritePrivateProfileStringW(L"mb", L"focusonly", b, g_ini);
 }
 
 // --------------------------------------------------------------- autostart
@@ -113,7 +122,7 @@ static void SetAuto(bool on) {
 
 // ----------------------------------------------------------------- shaders
 static const char* HLSL = R"(
-cbuffer CB : register(b0) { float strength; float3 pad; };
+cbuffer CB : register(b0) { float strength; float3 pad; int4 rA; int4 rB; };
 Texture2D t0 : register(t0);   // previous accumulated frame
 Texture2D t1 : register(t1);   // current frame / cursor texture
 SamplerState smp : register(s0);
@@ -130,7 +139,9 @@ PO PSBlend(VO i) {
     int3 p = int3((int2)i.pos.xy, 0);
     float3 prev = t0.Load(p).rgb;
     float3 cur  = t1.Load(p).rgb;
-    float3 r = lerp(cur, prev, strength);
+    bool inA = p.x >= rA.x && p.x < rA.z && p.y >= rA.y && p.y < rA.w;
+    bool inB = p.x >= rB.x && p.x < rB.z && p.y >= rB.y && p.y < rB.w;
+    float3 r = lerp(cur, prev, (inA || inB) ? strength : 0.0);
     PO o; o.bb = float4(r, 1); o.acc = float4(r, 1); return o;
 }
 float4 PSCursor(VO i) : SV_Target { return t1.Sample(smp, i.uv); }
@@ -186,6 +197,60 @@ static LRESULT CALLBACK OverlayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 
+// Updates a[] = {left, top, right, bottom} (monitor-relative) of the area that should be blurred:
+// the active window, or the whole screen when the desktop itself is active.
+static void UpdateFocusRect(const RECT& mon, int a[4]) {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return;
+    wchar_t cls[64] = {};
+    GetClassNameW(fg, cls, 64);
+    // taskbar / start menu / tray flyouts: keep whatever was blurred before
+    if (!wcscmp(cls, L"Shell_TrayWnd") || !wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") ||
+        !wcscmp(cls, L"Windows.UI.Core.CoreWindow") || !wcscmp(cls, L"XamlExplorerHostIslandWindow")) return;
+    int W = mon.right - mon.left, H = mon.bottom - mon.top;
+    if (!wcscmp(cls, L"Progman") || !wcscmp(cls, L"WorkerW")) { a[0] = 0; a[1] = 0; a[2] = W; a[3] = H; return; }
+    a[0] = a[1] = a[2] = a[3] = 0;
+    if (IsIconic(fg)) return;
+    RECT r = {};
+    if (FAILED(DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, &r, sizeof(r)))) GetWindowRect(fg, &r);
+    int l = std::max<LONG>(r.left, mon.left) - mon.left,   t = std::max<LONG>(r.top, mon.top) - mon.top;
+    int rr = std::min<LONG>(r.right, mon.right) - mon.left, bb = std::min<LONG>(r.bottom, mon.bottom) - mon.top;
+    if (l < rr && t < bb) { a[0] = l; a[1] = t; a[2] = rr; a[3] = bb; }
+}
+
+// True when a game / fullscreen app (not a browser or media player) covers the whole monitor
+static bool IsGameFullscreen(HMONITOR mon) {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    wchar_t cls[64] = {};
+    GetClassNameW(fg, cls, 64);
+    if (!wcscmp(cls, L"Progman") || !wcscmp(cls, L"WorkerW") || !wcscmp(cls, L"Shell_TrayWnd")) return false;
+    if (MonitorFromWindow(fg, MONITOR_DEFAULTTONULL) != mon) return false;
+    if ((GetWindowLongW(fg, GWL_STYLE) & WS_CAPTION) == WS_CAPTION) return false;   // normal window with title bar
+    MONITORINFO mi = {sizeof(mi)};
+    GetMonitorInfoW(mon, &mi);
+    RECT r;
+    GetWindowRect(fg, &r);
+    if (r.left > mi.rcMonitor.left || r.top > mi.rcMonitor.top ||
+        r.right < mi.rcMonitor.right || r.bottom < mi.rcMonitor.bottom) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    if (pid == GetCurrentProcessId()) return false;
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!p) return true;
+    bool game = true;
+    wchar_t path[MAX_PATH] = {}; DWORD n = MAX_PATH;
+    if (QueryFullProcessImageNameW(p, 0, path, &n)) {
+        const wchar_t* name = wcsrchr(path, L'\\');
+        name = name ? name + 1 : path;
+        static const wchar_t* skip[] = {L"chrome.exe", L"msedge.exe", L"firefox.exe", L"brave.exe", L"opera.exe",
+                                        L"vivaldi.exe", L"vlc.exe", L"explorer.exe", L"mpc-hc64.exe", L"PotPlayerMini64.exe"};
+        for (const wchar_t* s : skip) if (!_wcsicmp(name, s)) { game = false; break; }
+    }
+    CloseHandle(p);
+    return game;
+}
+
 // Returns true if the session should be restarted (device lost etc.)
 static bool RunSession() {
     ComPtr<IDXGIFactory1> fac;
@@ -210,6 +275,12 @@ static bool RunSession() {
     D3D_FEATURE_LEVEL fl[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0};
     if (FAILED(D3D11CreateDevice(ad.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, 0, fl, 3,
                                  D3D11_SDK_VERSION, &dev, nullptr, &ctx))) return false;
+    {   // our GPU work gets the lowest priority so the game always wins
+        ComPtr<IDXGIDevice> dd;
+        if (SUCCEEDED(dev.As(&dd))) dd->SetGPUThreadPriority(-7);
+        ComPtr<IDXGIDevice1> d1;
+        if (SUCCEEDED(dev.As(&d1))) d1->SetMaximumFrameLatency(1);
+    }
 
     // ---- overlay window (topmost, click-through, excluded from capture)
     RECT r = od.DesktopCoordinates;
@@ -256,7 +327,7 @@ static bool RunSession() {
     dev->CreatePixelShader(bCu->GetBufferPointer(), bCu->GetBufferSize(), nullptr, &psCur);
 
     ComPtr<ID3D11Buffer> cb;
-    { D3D11_BUFFER_DESC bd = {}; bd.ByteWidth = 16; bd.Usage = D3D11_USAGE_DEFAULT; bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    { D3D11_BUFFER_DESC bd = {}; bd.ByteWidth = 48; bd.Usage = D3D11_USAGE_DEFAULT; bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
       dev->CreateBuffer(&bd, nullptr, &cb); }
     ComPtr<ID3D11SamplerState> smp;
     { D3D11_SAMPLER_DESC s = {}; s.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
@@ -287,7 +358,10 @@ static bool RunSession() {
     UINT cw = 0, ch = 0; POINT cpos = {0, 0}; bool cvis = false;
     UINT TW = (UINT)W, TH = (UINT)H;
     int src = 0, quality = -1, idle = 0; bool first = true, visible = false, restart = false;
-    ULONGLONG lastTop = 0;
+    ULONGLONG lastTop = 0, lastGame = 0, lastFg = 0;
+    bool gameFs = false;
+    int focus[4] = {0, 0, W, H};
+    POINT hist[16] = {}; int hpos = 0; bool hinit = false;
     ID3D11ShaderResourceView* nullSRV[2] = {nullptr, nullptr};
     ID3D11RenderTargetView* nullRTV[2] = {nullptr, nullptr};
 
@@ -298,6 +372,11 @@ static bool RunSession() {
         while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
 
         if (!g.enabled) { dup.Reset(); hide(); Sleep(100); continue; }
+        if (g.autoPause) {
+            ULONGLONG t = GetTickCount64();
+            if (t - lastGame > 250) { gameFs = IsGameFullscreen(prim); lastGame = t; }
+            if (gameFs) { dup.Reset(); hide(); Sleep(150); continue; }   // zero cost in games
+        }
 
         if (!dup) {
             if (FAILED(out1->DuplicateOutput(dev.Get(), &dup))) { hide(); Sleep(500); continue; }
@@ -318,7 +397,8 @@ static bool RunSession() {
         // ---- capture
         DXGI_OUTDUPL_FRAME_INFO fi = {};
         ComPtr<IDXGIResource> res;
-        HRESULT hr = dup->AcquireNextFrame(idle > 120 ? 50 : 0, &fi, &res);
+        // Block until DWM delivers the next frame: exactly one blend per captured frame -> smooth pacing
+        HRESULT hr = dup->AcquireNextFrame(idle > 30 ? 100 : 17, &fi, &res);
         if (hr == S_OK) {
             idle = 0;
             ComPtr<ID3D11Texture2D> t;
@@ -357,15 +437,34 @@ static bool RunSession() {
                 ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
             }
         } else if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-            if (idle > 120) continue;     // static screen and fully converged: do nothing
+            if (idle > 30) continue;      // static screen and trails faded: do nothing
             ++idle;
         } else {                          // ACCESS_LOST (resolution change, UAC, exclusive fullscreen...)
             dup.Reset(); hide(); Sleep(200); continue;
         }
 
         // ---- blend + present
-        float cbv[4] = {first ? 0.f : g.strength.load() / 100.f, 0, 0, 0};
-        ctx->UpdateSubresource(cb.Get(), 0, nullptr, cbv, 0, 0);
+        int ra[4] = {0, 0, W, H}, rb[4] = {0, 0, 0, 0};      // default: whole screen
+        if (g.focusOnly) {
+            ULONGLONG tf = GetTickCount64();
+            if (tf - lastFg > 50) { UpdateFocusRect(r, focus); lastFg = tf; }
+            memcpy(ra, focus, sizeof(ra));
+            if (!hinit) { for (auto& p : hist) p = cpos; hinit = true; }
+            hist[hpos] = cpos; hpos = (hpos + 1) % 16;
+            if (cvis) {                                       // box around the recent cursor path
+                int x0 = hist[0].x, x1 = hist[0].x, y0 = hist[0].y, y1 = hist[0].y;
+                for (auto& p : hist) {
+                    x0 = std::min<int>(x0, p.x); x1 = std::max<int>(x1, p.x);
+                    y0 = std::min<int>(y0, p.y); y1 = std::max<int>(y1, p.y);
+                }
+                rb[0] = std::max(0, x0 - 64);          rb[1] = std::max(0, y0 - 64);
+                rb[2] = std::min<int>(W, x1 + (int)cw + 64); rb[3] = std::min<int>(H, y1 + (int)ch + 64);
+            }
+        }
+        struct { float s; float pad[3]; int a[4]; int b[4]; } cbv = {};
+        cbv.s = first ? 0.f : g.strength.load() / 100.f;
+        memcpy(cbv.a, ra, sizeof(ra)); memcpy(cbv.b, rb, sizeof(rb));
+        ctx->UpdateSubresource(cb.Get(), 0, nullptr, &cbv, 0, 0);
         ID3D11RenderTargetView* rtvs[2] = {bbRTV.Get(), acc[1 - src].rtv.Get()};
         ctx->OMSetRenderTargets(2, rtvs, nullptr);
         D3D11_VIEWPORT vp = {0.f, 0.f, (float)W, (float)H, 0.f, 1.f};
@@ -407,9 +506,9 @@ static void RenderThread() {
 }
 
 // ------------------------------------------------------------------ main UI
-enum { ID_ENABLE = 1, ID_STR, ID_QUAL, ID_RATE, ID_AUTO, IDM_SHOW = 100, IDM_TOGGLE, IDM_EXIT, HK_TOGGLE = 1 };
+enum { ID_ENABLE = 1, ID_STR, ID_QUAL, ID_RATE, ID_AUTO, ID_PAUSE, ID_FOCUS, IDM_SHOW = 100, IDM_TOGGLE, IDM_EXIT, HK_TOGGLE = 1 };
 static const UINT WM_TRAY = WM_APP + 1;
-static HWND hEnable, hStr, hStrLbl, hQual, hRate, hAuto;
+static HWND hEnable, hStr, hStrLbl, hQual, hRate, hAuto, hPause, hFocus;
 static NOTIFYICONDATAW g_nid;
 
 static HWND Ctl(const wchar_t* cls, const wchar_t* txt, DWORD style, int x, int y, int w, int h, int id, DWORD ex = 0) {
@@ -450,6 +549,10 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         SendMessageW(hRate, CB_SETCURSEL, g.rate.load() - 1, 0);
         hAuto = Ctl(L"BUTTON", L"Start with Windows", BS_AUTOCHECKBOX, 16, 224, 300, 22, ID_AUTO);
         SendMessageW(hAuto, BM_SETCHECK, GetAuto() ? BST_CHECKED : BST_UNCHECKED, 0);
+        hFocus = Ctl(L"BUTTON", L"Blur only the active window + cursor", BS_AUTOCHECKBOX, 16, 252, 320, 22, ID_FOCUS);
+        SendMessageW(hFocus, BM_SETCHECK, g.focusOnly ? BST_CHECKED : BST_UNCHECKED, 0);
+        hPause = Ctl(L"BUTTON", L"Pause automatically in fullscreen games (zero cost)", BS_AUTOCHECKBOX, 16, 278, 320, 22, ID_PAUSE);
+        SendMessageW(hPause, BM_SETCHECK, g.autoPause ? BST_CHECKED : BST_UNCHECKED, 0);
         UpdateStrLabel(); SyncUI();
 
         memset(&g_nid, 0, sizeof(g_nid));
@@ -478,6 +581,8 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (HIWORD(w) == CBN_SELCHANGE) { g.rate = (int)SendMessageW(hRate, CB_GETCURSEL, 0, 0) + 1; SaveCfg(); }
             break;
         case ID_AUTO: SetAuto(SendMessageW(hAuto, BM_GETCHECK, 0, 0) == BST_CHECKED); break;
+        case ID_FOCUS: g.focusOnly = SendMessageW(hFocus, BM_GETCHECK, 0, 0) == BST_CHECKED; SaveCfg(); break;
+        case ID_PAUSE: g.autoPause = SendMessageW(hPause, BM_GETCHECK, 0, 0) == BST_CHECKED; SaveCfg(); break;
         case IDM_SHOW: ShowWindow(h, SW_SHOW); SetForegroundWindow(h); break;
         case IDM_TOGGLE: ToggleEnabled(); break;
         case IDM_EXIT: DestroyWindow(h); break;
@@ -526,7 +631,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     RegisterClassW(&wc);
     HWND h = CreateWindowExW(0, L"MBMain", L"Motion Blur Overlay",
                              WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                             CW_USEDEFAULT, CW_USEDEFAULT, 360, 300, nullptr, nullptr, inst, nullptr);
+                             CW_USEDEFAULT, CW_USEDEFAULT, 360, 370, nullptr, nullptr, inst, nullptr);
     ShowWindow(h, SW_SHOW);
 
     std::thread rt(RenderThread);
