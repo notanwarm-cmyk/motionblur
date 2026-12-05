@@ -34,6 +34,11 @@
 #include <dxgi1_2.h>
 #include <d3dcompiler.h>
 #include <dwmapi.h>
+#include <commdlg.h>
+#include <setupapi.h>
+#include <hidsdi.h>
+#include <hidpi.h>
+#include <string>
 #include <algorithm>
 #include <wrl/client.h>
 #include <atomic>
@@ -46,6 +51,9 @@
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "comdlg32.lib")
+#pragma comment(lib, "hid.lib")
+#pragma comment(lib, "setupapi.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3dcompiler.lib")
 #pragma comment(lib, "user32.lib")
@@ -67,6 +75,7 @@ struct Settings {
     std::atomic<int>  quality{1};      // 0 = fast, 1 = high
     std::atomic<int>  rate{1};         // present interval when frame-gen is off
     std::atomic<int>  fgMul{1};        // 1 = frame generation OFF, 2..16 = max multiplier
+    std::atomic<int>  blurMode{0};     // 0 = motion vectors (instant, no lag), 1 = accumulation (ghost trails)
     std::atomic<bool> enabled{true};
     std::atomic<bool> autoPause{false};
     std::atomic<bool> focusOnly{true};
@@ -85,6 +94,8 @@ static void LoadCfg() {
     g.quality   = GetPrivateProfileIntW(L"mb", L"quality", 1, g_ini);
     g.rate      = GetPrivateProfileIntW(L"mb", L"rate", 1, g_ini);
     g.fgMul     = GetPrivateProfileIntW(L"mb", L"fgmul", 1, g_ini);
+    g.blurMode  = GetPrivateProfileIntW(L"mb", L"blurmode", 0, g_ini);
+    if (g.blurMode < 0 || g.blurMode > 1) g.blurMode = 0;
     g.enabled   = GetPrivateProfileIntW(L"mb", L"enabled", 1, g_ini) != 0;
     g.autoPause = GetPrivateProfileIntW(L"mb", L"autopause", 0, g_ini) != 0;
     g.focusOnly = GetPrivateProfileIntW(L"mb", L"focusonly", 1, g_ini) != 0;
@@ -99,7 +110,7 @@ static void SaveCfg() {
     wchar_t b[16];
     auto w = [&](const wchar_t* k, int v) { swprintf(b, 16, L"%d", v); WritePrivateProfileStringW(L"mb", k, b, g_ini); };
     w(L"strength", g.strength.load()); w(L"quality", g.quality.load()); w(L"rate", g.rate.load());
-    w(L"fgmul", g.fgMul.load()); w(L"enabled", g.enabled.load() ? 1 : 0);
+    w(L"fgmul", g.fgMul.load()); w(L"blurmode", g.blurMode.load()); w(L"enabled", g.enabled.load() ? 1 : 0);
     w(L"autopause", g.autoPause.load() ? 1 : 0); w(L"focusonly", g.focusOnly.load() ? 1 : 0);
 }
 
@@ -131,10 +142,10 @@ static void SetAuto(bool on) {
 static const char* HLSL = R"(
 cbuffer CB : register(b0) { float strength; float3 pad; int4 rA; int4 rB; };
 cbuffer CB1 : register(b1) {
-    float tt; int radius; int stride; int pad0;
+    float tt; int radius; int stride; int nsamp;
     int4 mask;
     float2 invSize; float2 invBlk;
-    int2 lowSize; int2 pad1;
+    int2 lowSize; float shutter; int pad1;
 };
 Texture2D t0 : register(t0);
 Texture2D t1 : register(t1);
@@ -164,7 +175,26 @@ PO PSBlend(VO i) {
 }
 
 // ---- cursor sprite
-float4 PSCursor(VO i) : SV_Target { return t1.Sample(smp, i.uv); }
+float4 PSCursor(VO i) : SV_Target { float4 c = t1.Sample(smp, i.uv); c.a *= tt; return c; }
+
+// ---- motion-vector blur: samples the CURRENT frame (t1) along the motion vector (t2).
+// No temporal lag: the image is never delayed, only smeared behind the motion.
+float4 PSMBlur(VO i) : SV_Target {
+    int2 p = (int2)i.pos.xy;
+    float3 c0 = t1.Load(int3(p, 0)).rgb;
+    if (p.x < mask.x || p.x >= mask.z || p.y < mask.y || p.y >= mask.w) return float4(c0, 1);
+    float4 m = t2.SampleLevel(lin, i.pos.xy * invBlk, 0);
+    float rel = saturate((0.14 - m.z) / 0.06);
+    float2 v = m.xy * 4.0 * rel * shutter;               // blur vector in pixels
+    if (dot(v, v) < 0.5) return float4(c0, 1);
+    float2 uv = i.pos.xy * invSize;
+    float3 s = float3(0, 0, 0);
+    [loop] for (int k = 0; k < nsamp; ++k) {
+        float u = (float)k / (float)(nsamp - 1);
+        s += t1.SampleLevel(lin, uv - v * invSize * u, 0).rgb;
+    }
+    return float4(s / (float)nsamp, 1);
+}
 
 // ---- 1/4 resolution luma of a full-res frame (t1)
 float PSLuma(VO i) : SV_Target {
@@ -219,10 +249,10 @@ float4 PSInterp(VO i) : SV_Target {
 )";
 
 struct CB1Data {
-    float tt; int radius; int stride; int pad0;
+    float tt; int radius; int stride; int nsamp;
     int mask[4];
     float invSize[2]; float invBlk[2];
-    int lowSize[2]; int pad1[2];
+    int lowSize[2]; float shutter; int pad1;
 };
 
 struct Tex {
@@ -406,16 +436,18 @@ static bool RunSession() {
         return b;
     };
     ComPtr<ID3DBlob> bVS = compile("VS", "vs_4_0"), bBl = compile("PSBlend", "ps_4_0"), bCu = compile("PSCursor", "ps_4_0"),
-                     bLu = compile("PSLuma", "ps_4_0"), bMe = compile("PSME", "ps_4_0"), bIn = compile("PSInterp", "ps_4_0");
-    if (!bVS || !bBl || !bCu || !bLu || !bMe || !bIn) { sc.Reset(); DestroyWindow(hw); return false; }
+                     bLu = compile("PSLuma", "ps_4_0"), bMe = compile("PSME", "ps_4_0"), bIn = compile("PSInterp", "ps_4_0"),
+                     bMB = compile("PSMBlur", "ps_4_0");
+    if (!bVS || !bBl || !bCu || !bLu || !bMe || !bIn || !bMB) { sc.Reset(); DestroyWindow(hw); return false; }
     ComPtr<ID3D11VertexShader> vs;
-    ComPtr<ID3D11PixelShader> psBlend, psCur, psLuma, psME, psInterp;
+    ComPtr<ID3D11PixelShader> psBlend, psCur, psLuma, psME, psInterp, psMBlur;
     dev->CreateVertexShader(bVS->GetBufferPointer(), bVS->GetBufferSize(), nullptr, &vs);
     dev->CreatePixelShader(bBl->GetBufferPointer(), bBl->GetBufferSize(), nullptr, &psBlend);
     dev->CreatePixelShader(bCu->GetBufferPointer(), bCu->GetBufferSize(), nullptr, &psCur);
     dev->CreatePixelShader(bLu->GetBufferPointer(), bLu->GetBufferSize(), nullptr, &psLuma);
     dev->CreatePixelShader(bMe->GetBufferPointer(), bMe->GetBufferSize(), nullptr, &psME);
     dev->CreatePixelShader(bIn->GetBufferPointer(), bIn->GetBufferSize(), nullptr, &psInterp);
+    dev->CreatePixelShader(bMB->GetBufferPointer(), bMB->GetBufferSize(), nullptr, &psMBlur);
 
     ComPtr<ID3D11Buffer> cb, cb1;
     { D3D11_BUFFER_DESC bd = {}; bd.ByteWidth = 48; bd.Usage = D3D11_USAGE_DEFAULT; bd.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
@@ -448,6 +480,8 @@ static bool RunSession() {
     // ---- runtime state
     ComPtr<IDXGIOutputDuplication> dup;
     Tex frames[2], interp, luma[2], mvt;              // full-res frames, interpolated frame, 1/4-res luma, motion vectors
+    Tex comp;                                         // final composed image (blur + cursor) before presenting
+    POINT cprev = {0, 0}; bool mvValid = false; CB1Data c1 = {};
     Tex acc[2];                                       // motion-blur accumulation
     int idx = 0, lc = 0; bool prevValid = false; LONGLONG lastPT = 0;
     UINT LW = 0, LH = 0, BW = 0, BH = 0;
@@ -479,7 +513,7 @@ static bool RunSession() {
     };
 
     // motion blur + present of one frame (real or generated)
-    auto presentBlend = [&](ID3D11ShaderResourceView* curSrv, UINT sync) -> bool {
+    auto presentBlend = [&](ID3D11ShaderResourceView* curSrv, UINT sync, bool accumulate) -> bool {
         int ra[4] = {0, 0, W, H}, rb[4] = {0, 0, 0, 0};
         if (g.focusOnly) {
             ULONGLONG tf = GetTickCount64();
@@ -498,7 +532,7 @@ static bool RunSession() {
             }
         }
         struct { float s; float pad[3]; int a[4]; int b[4]; } cbv = {};
-        cbv.s = first ? 0.f : g.strength.load() / 100.f;
+        cbv.s = (first || !accumulate) ? 0.f : g.strength.load() / 100.f;
         memcpy(cbv.a, ra, sizeof(ra)); memcpy(cbv.b, rb, sizeof(rb));
         ctx->UpdateSubresource(cb.Get(), 0, nullptr, &cbv, 0, 0);
 
@@ -525,6 +559,44 @@ static bool RunSession() {
         return true;
     };
 
+    // upload the per-pass constants (tt = interpolation time / sprite alpha)
+    auto upd = [&](float tt) { c1.tt = tt; ctx->UpdateSubresource(cb1.Get(), 0, nullptr, &c1, 0, 0); };
+
+    // draw the cursor onto the composed image. In motion-vector mode it gets a trail behind it
+    // while the newest copy stays fully opaque (no lag). tc = 0..1 position between the last two samples.
+    auto drawCursor = [&](float tc) {
+        if (!cvis || !curSRV2 || !comp.rtv) return;
+        float vx = (float)(cpos.x - cprev.x), vy = (float)(cpos.y - cprev.y);
+        float sh = (g.blurMode.load() == 0) ? g.strength.load() / 100.f : 0.f;
+        float lx = cprev.x + vx * tc, ly = cprev.y + vy * tc;
+        int n = std::min(16, (int)(std::sqrt(vx * vx + vy * vy) * sh / 3.f) + 1);
+        ctx->OMSetRenderTargets(1, comp.rtv.GetAddressOf(), nullptr);
+        ctx->PSSetShader(psCur.Get(), nullptr, 0);
+        ctx->PSSetShaderResources(1, 1, curSRV2.GetAddressOf());
+        ctx->OMSetBlendState(alphaBlend.Get(), nullptr, 0xFFFFFFFF);
+        for (int k = 0; k < n; ++k) {
+            float back = (n == 1) ? 0.f : sh * (1.f - (float)k / (float)(n - 1));
+            D3D11_VIEWPORT vp = {lx - vx * back, ly - vy * back, (float)cw, (float)ch, 0.f, 1.f};
+            ctx->RSSetViewports(1, &vp);
+            upd(k == n - 1 ? 1.f : 0.35f);
+            ctx->Draw(3, 0);
+        }
+        ctx->PSSetShaderResources(0, 3, nullSRV);
+        ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
+    };
+
+    // build the final image of one frame: motion-vector blur (or plain copy) + cursor
+    auto compose = [&](Tex& srcT, float tc) {
+        if (mvValid && g.blurMode.load() == 0) {
+            upd(1.f);
+            pass(comp.rtv.Get(), TW, TH, psMBlur.Get(), nullptr, srcT.srv.Get(), mvt.srv.Get());
+        } else {
+            ctx->CopyResource(comp.tex.Get(), srcT.tex.Get());
+        }
+        drawCursor(tc);
+    };
+
     while (!g_quit) {
         MSG m;
         while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageW(&m); }
@@ -543,6 +615,7 @@ static bool RunSession() {
             MakeTex(dev.Get(), TW, TH, dd.ModeDesc.Format, frames[0]);
             MakeTex(dev.Get(), TW, TH, dd.ModeDesc.Format, frames[1]);
             MakeTex(dev.Get(), TW, TH, dd.ModeDesc.Format, interp);
+            MakeTex(dev.Get(), TW, TH, dd.ModeDesc.Format, comp);
             LW = (TW + 3) / 4; LH = (TH + 3) / 4; BW = (LW + 7) / 8; BH = (LH + 7) / 8;
             MakeTex(dev.Get(), LW, LH, DXGI_FORMAT_R8_UNORM, luma[0]);
             MakeTex(dev.Get(), LW, LH, DXGI_FORMAT_R8_UNORM, luma[1]);
@@ -557,11 +630,29 @@ static bool RunSession() {
             MakeTex(dev.Get(), TW, TH, f, acc[1]);
             first = true;
         }
-        if (!frames[0].tex || !frames[1].tex || !interp.tex || !luma[0].tex || !luma[1].tex || !mvt.tex ||
+        if (!frames[0].tex || !frames[1].tex || !interp.tex || !comp.tex || !luma[0].tex || !luma[1].tex || !mvt.tex ||
             !acc[0].tex || !acc[1].tex) { Sleep(200); dup.Reset(); continue; }
 
         const int fg = g.fgMul.load();
-        if (fg <= 1) prevValid = false;
+        const bool needMV = g.blurMode.load() == 0 && g.strength.load() > 0;   // motion-vector blur needs the motion search
+        const bool needME = fg > 1 || needMV;
+        if (!needME) prevValid = false;
+        mvValid = false;
+
+        c1.radius = g.quality ? 14 : 8; c1.stride = 2; c1.nsamp = g.quality ? 20 : 10;
+        c1.lowSize[0] = (int)LW; c1.lowSize[1] = (int)LH;
+        c1.invSize[0] = 1.f / (float)TW; c1.invSize[1] = 1.f / (float)TH;
+        c1.invBlk[0] = 1.f / (float)(BW * 32); c1.invBlk[1] = 1.f / (float)(BH * 32);
+        c1.shutter = g.strength.load() / 100.f;
+        {
+            int im[4] = {0, 0, W, H};
+            if (g.focusOnly) {
+                ULONGLONG tf = GetTickCount64();
+                if (tf - lastFg > 50) { UpdateFocusRect(r, focus); lastFg = tf; }
+                memcpy(im, focus, sizeof(im));
+            }
+            memcpy(c1.mask, im, sizeof(im));
+        }
 
         // ---- capture: block until DWM delivers the next frame
         DXGI_OUTDUPL_FRAME_INFO fi = {};
@@ -571,10 +662,14 @@ static bool RunSession() {
         if (hr == S_OK) {
             idle = 0;
             bool content = fi.LastPresentTime.QuadPart != 0;       // false = only the mouse moved
-            if (content && fg > 1) { prevIdx = idx; idx ^= 1; newFrame = true; }
+            if (content && needME) { prevIdx = idx; idx ^= 1; newFrame = true; }
             ComPtr<ID3D11Texture2D> t;
             if (SUCCEEDED(res.As(&t))) ctx->CopyResource(frames[idx].tex.Get(), t.Get());
-            if (fi.LastMouseUpdateTime.QuadPart) { cpos = fi.PointerPosition.Position; cvis = fi.PointerPosition.Visible != 0; }
+            {
+                POINT old = cpos;
+                if (fi.LastMouseUpdateTime.QuadPart) { cpos = fi.PointerPosition.Position; cvis = fi.PointerPosition.Visible != 0; }
+                cprev = old;                       // velocity = cpos - cprev (zero when the mouse is still)
+            }
             if (fi.PointerShapeBufferSize) {
                 std::vector<BYTE> buf(fi.PointerShapeBufferSize); UINT req = 0;
                 DXGI_OUTDUPL_POINTER_SHAPE_INFO si = {};
@@ -593,21 +688,8 @@ static bool RunSession() {
                 }
             }
             dup->ReleaseFrame();
-
-            // draw the cursor into the captured frame so it gets blurred as well
-            if (cvis && curSRV2) {
-                ctx->OMSetRenderTargets(1, frames[idx].rtv.GetAddressOf(), nullptr);
-                D3D11_VIEWPORT vp = {(float)cpos.x, (float)cpos.y, (float)cw, (float)ch, 0.f, 1.f};
-                ctx->RSSetViewports(1, &vp);
-                ctx->PSSetShader(psCur.Get(), nullptr, 0);
-                ctx->PSSetShaderResources(1, 1, curSRV2.GetAddressOf());
-                ctx->OMSetBlendState(alphaBlend.Get(), nullptr, 0xFFFFFFFF);
-                ctx->Draw(3, 0);
-                ctx->PSSetShaderResources(0, 3, nullSRV);
-                ctx->OMSetRenderTargets(0, nullptr, nullptr);
-                ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFF);
-            }
         } else if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+            cprev = cpos;                 // nothing moved
             if (idle > 30) continue;      // static screen and trails faded: do nothing
             ++idle;
         } else {                          // ACCESS_LOST (resolution change, UAC, exclusive fullscreen...)
@@ -624,29 +706,22 @@ static bool RunSession() {
             lc ^= 1;
 
             // auto-fit the multiplier to the screen refresh: 33 ms gap on a 60 Hz screen -> x2, 50 ms -> x3 ...
+            const bool dtOk = prevValid && dt > 0.0 && dt <= 200.0;
             int meff = 1;
-            if (prevValid && dt > 0.0 && dt <= 200.0)
-                meff = std::min(fg, (int)std::floor(dt / vsyncMs + 0.3));
+            if (dtOk && fg > 1) meff = std::min(fg, (int)std::floor(dt / vsyncMs + 0.3));
 
-            if (meff >= 2) {
-                int im[4] = {0, 0, W, H};
-                if (g.focusOnly) { UpdateFocusRect(r, focus); memcpy(im, focus, sizeof(im)); }
-
-                CB1Data c = {};
-                c.radius = g.quality ? 8 : 6; c.stride = g.quality ? 1 : 2;
-                c.lowSize[0] = (int)LW; c.lowSize[1] = (int)LH;
-                c.invSize[0] = 1.f / (float)TW; c.invSize[1] = 1.f / (float)TH;
-                c.invBlk[0] = 1.f / (float)(BW * 32); c.invBlk[1] = 1.f / (float)(BH * 32);
-                memcpy(c.mask, im, sizeof(im));
-                ctx->UpdateSubresource(cb1.Get(), 0, nullptr, &c, 0, 0);
+            if (dtOk && (meff >= 2 || needMV)) {
+                upd(0.f);
                 pass(mvt.rtv.Get(), BW, BH, psME.Get(), luma[lc ^ 1].srv.Get(), luma[lc].srv.Get(), nullptr);
+                mvValid = true;
 
                 for (int k = 1; k < meff && !g_quit; ++k) {
-                    c.tt = (float)k / (float)meff;
-                    ctx->UpdateSubresource(cb1.Get(), 0, nullptr, &c, 0, 0);
+                    float tk = (float)k / (float)meff;
+                    upd(tk);
                     pass(interp.rtv.Get(), TW, TH, psInterp.Get(),
                          frames[prevIdx].srv.Get(), frames[idx].srv.Get(), mvt.srv.Get());
-                    if (!presentBlend(interp.srv.Get(), 1)) break;
+                    compose(interp, tk);
+                    if (!presentBlend(comp.srv.Get(), 1, g.blurMode.load() == 1)) break;
                 }
                 if (restart) break;
             }
@@ -654,7 +729,8 @@ static bool RunSession() {
         }
 
         // ---- the real frame (or the last one again while the screen is idle)
-        if (!presentBlend(frames[idx].srv.Get(), fg > 1 ? 1u : (UINT)g.rate.load())) break;
+        compose(frames[idx], 1.f);
+        if (!presentBlend(comp.srv.Get(), fg > 1 ? 1u : (UINT)g.rate.load(), g.blurMode.load() == 1)) break;
     }
 
     if (ctx) { ctx->ClearState(); ctx->Flush(); }
@@ -674,10 +750,439 @@ static void RenderThread() {
     }
 }
 
+// =====================================================================
+//  RGB lighting (keyboard / mouse / any RGB device) through OpenRGB
+//  OpenRGB (free, open source, openrgb.org) auto-detects hundreds of
+//  devices from many brands. This program just drives it.
+// =====================================================================
+struct Dev { int idx = 0; std::wstring name, type, path; bool native = false; };
+static wchar_t g_orgb[MAX_PATH] = L"";
+static COLORREF g_rgb = RGB(255, 255, 255);
+static bool g_rgbStartup = false;
+static std::vector<Dev> g_devs;                      // UI thread only
+static HWND g_rgbWnd, hrPath, hrList, hrSwatch, hrStatus, hrStartup;
+static HBRUSH g_swatchBrush;
+static const UINT WM_RGB_STATUS = WM_APP + 2, WM_RGB_DEVS = WM_APP + 3;
+enum { RID_BROWSE = 200, RID_DETECT, RID_PICK, RID_WHITE, RID_RED, RID_GREEN, RID_BLUE, RID_PURPLE, RID_APPLY, RID_STARTUP };
+
+static void FindOpenRgb() {
+    const wchar_t* envs[] = {L"ProgramFiles", L"LOCALAPPDATA"};
+    const wchar_t* subs[] = {L"\\OpenRGB\\OpenRGB.exe", L"\\Programs\\OpenRGB\\OpenRGB.exe"};
+    wchar_t base[MAX_PATH];
+    for (int i = 0; i < 2; ++i) {
+        if (GetEnvironmentVariableW(envs[i], base, MAX_PATH)) {
+            std::wstring p = std::wstring(base) + subs[i];
+            if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) { wcscpy_s(g_orgb, p.c_str()); return; }
+        }
+    }
+}
+static void SaveRgbCfg() {
+    wchar_t b[32];
+    WritePrivateProfileStringW(L"rgb", L"openrgb", g_orgb, g_ini);
+    swprintf(b, 32, L"%d", (int)g_rgb); WritePrivateProfileStringW(L"rgb", L"color", b, g_ini);
+    swprintf(b, 32, L"%d", g_rgbStartup ? 1 : 0); WritePrivateProfileStringW(L"rgb", L"startup", b, g_ini);
+}
+static void LoadRgbCfg() {
+    GetPrivateProfileStringW(L"rgb", L"openrgb", L"", g_orgb, MAX_PATH, g_ini);
+    g_rgb = (COLORREF)GetPrivateProfileIntW(L"rgb", L"color", (int)RGB(255, 255, 255), g_ini);
+    g_rgbStartup = GetPrivateProfileIntW(L"rgb", L"startup", 0, g_ini) != 0;
+    if (!g_orgb[0]) FindOpenRgb();
+}
+static void SetRgbColor(COLORREF c) {
+    g_rgb = c;
+    if (g_swatchBrush) DeleteObject(g_swatchBrush);
+    g_swatchBrush = CreateSolidBrush(c);
+    if (hrSwatch) InvalidateRect(hrSwatch, nullptr, TRUE);
+    SaveRgbCfg();
+}
+
+static std::wstring Widen(const std::string& s) {
+    if (s.empty()) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], n);
+    return w;
+}
+static std::wstring DirOf(const std::wstring& p) {
+    size_t k = p.find_last_of(L"\\/");
+    return k == std::wstring::npos ? L"" : p.substr(0, k);
+}
+static bool IsKbMouse(const std::wstring& type) {
+    return type.find(L"Keyboard") != std::wstring::npos || type.find(L"Mouse") != std::wstring::npos;
+}
+
+// Runs a hidden console program, captures its output, kills it after timeoutMs
+static bool RunProc(const std::wstring& cmd, const std::wstring& dir, std::string* out, DWORD timeoutMs, DWORD* code) {
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
+    HANDLE rd = nullptr, wr = nullptr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return false;
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si = {}; si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+    si.hStdOutput = wr; si.hStdError = wr;
+    PROCESS_INFORMATION pi = {};
+    std::wstring c = cmd;
+    BOOL ok = CreateProcessW(nullptr, &c[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+                             dir.empty() ? nullptr : dir.c_str(), &si, &pi);
+    CloseHandle(wr);
+    if (!ok) { CloseHandle(rd); return false; }
+    char buf[4096];
+    auto drain = [&]() {
+        DWORD avail = 0;
+        while (PeekNamedPipe(rd, nullptr, 0, nullptr, &avail, nullptr) && avail) {
+            DWORD n = 0;
+            if (!ReadFile(rd, buf, sizeof(buf), &n, nullptr) || !n) break;
+            if (out) out->append(buf, n);
+        }
+    };
+    DWORD t0 = GetTickCount();
+    for (;;) {
+        drain();
+        if (WaitForSingleObject(pi.hProcess, 50) == WAIT_OBJECT_0) break;
+        if (GetTickCount() - t0 > timeoutMs) { TerminateProcess(pi.hProcess, 1); break; }
+    }
+    drain();
+    DWORD ec = 1; GetExitCodeProcess(pi.hProcess, &ec);
+    if (code) *code = ec;
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(rd);
+    return true;
+}
+
+// Parses the text printed by "OpenRGB.exe --list-devices"
+static std::vector<Dev> ParseDevs(const std::string& s) {
+    std::vector<Dev> v;
+    std::wstring w = Widen(s);
+    size_t pos = 0; int cur = -1;
+    while (pos < w.size()) {
+        size_t e = w.find(L'\n', pos);
+        if (e == std::wstring::npos) e = w.size();
+        std::wstring line = w.substr(pos, e - pos);
+        pos = e + 1;
+        while (!line.empty() && (line.back() == L'\r' || line.back() == L' ')) line.pop_back();
+        if (!line.empty() && iswdigit(line[0])) {
+            size_t c = line.find(L": ");
+            if (c != std::wstring::npos && line.find_first_not_of(L"0123456789") == c) {
+                Dev d; d.idx = _wtoi(line.substr(0, c).c_str()); d.name = line.substr(c + 2);
+                v.push_back(d); cur = (int)v.size() - 1;
+                continue;
+            }
+        }
+        if (cur >= 0) {
+            size_t k = line.find_first_not_of(L" \t");
+            if (k != std::wstring::npos && line.compare(k, 5, L"Type:") == 0) {
+                size_t j = line.find_first_not_of(L" \t", k + 5);
+                v[(size_t)cur].type = (j == std::wstring::npos) ? L"" : line.substr(j);
+            }
+        }
+    }
+    return v;
+}
+
+// ---------------------------------------------------------------------
+//  Native support, no extra software: the HID "LampArray" standard
+//  (the same one Windows Dynamic Lighting uses). Any keyboard / mouse /
+//  light that follows the standard is found and controlled directly.
+// ---------------------------------------------------------------------
+struct NativeLamp { std::wstring path, name; };
+
+static HANDLE OpenHidPath(const std::wstring& p) {
+    HANDLE h = CreateFileW(p.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        h = CreateFileW(p.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    return h;
+}
+
+// true if this HID interface is a LampArray (usage page 0x59, usage 0x01); returns the report ids to use
+static bool LampInfo(HANDLE h, USHORT& featLen, int& ctrlId, int& rangeId, int& countId) {
+    PHIDP_PREPARSED_DATA pd = nullptr;
+    if (!HidD_GetPreparsedData(h, &pd)) return false;
+    bool ok = false;
+    HIDP_CAPS caps = {};
+    if (HidP_GetCaps(pd, &caps) == HIDP_STATUS_SUCCESS && caps.UsagePage == 0x59 && caps.Usage == 0x01) {
+        featLen = caps.FeatureReportByteLength;
+        ctrlId = rangeId = countId = -1;
+        USHORT n = caps.NumberFeatureValueCaps;
+        std::vector<HIDP_VALUE_CAPS> vc(n ? n : 1);
+        if (n && HidP_GetValueCaps(HidP_Feature, vc.data(), &n, pd) == HIDP_STATUS_SUCCESS) {
+            for (USHORT i = 0; i < n; ++i) {
+                if (vc[i].UsagePage != 0x59) continue;
+                USHORT u = vc[i].IsRange ? vc[i].Range.UsageMin : vc[i].NotRange.Usage;
+                if (u == 0x71) ctrlId = vc[i].ReportID;        // AutonomousMode
+                else if (u == 0x61) rangeId = vc[i].ReportID;  // LampIdStart (LampRangeUpdateReport)
+                else if (u == 0x03) countId = vc[i].ReportID;  // LampCount (LampArrayAttributesReport)
+            }
+        }
+        ok = ctrlId >= 0 && rangeId >= 0 && featLen >= 10;
+    }
+    HidD_FreePreparsedData(pd);
+    return ok;
+}
+
+static std::vector<NativeLamp> ScanNative() {
+    std::vector<NativeLamp> out;
+    GUID g; HidD_GetHidGuid(&g);
+    HDEVINFO di = SetupDiGetClassDevsW(&g, nullptr, nullptr, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+    if (di == INVALID_HANDLE_VALUE) return out;
+    for (DWORD i = 0;; ++i) {
+        SP_DEVICE_INTERFACE_DATA ifd = {}; ifd.cbSize = sizeof(ifd);
+        if (!SetupDiEnumDeviceInterfaces(di, nullptr, &g, i, &ifd)) break;
+        DWORD need = 0;
+        SetupDiGetDeviceInterfaceDetailW(di, &ifd, nullptr, 0, &need, nullptr);
+        if (!need) continue;
+        std::vector<BYTE> buf(need);
+        auto* det = (SP_DEVICE_INTERFACE_DETAIL_DATA_W*)buf.data();
+        det->cbSize = sizeof(SP_DEVICE_INTERFACE_DETAIL_DATA_W);
+        if (!SetupDiGetDeviceInterfaceDetailW(di, &ifd, det, need, nullptr, nullptr)) continue;
+        HANDLE h = OpenHidPath(det->DevicePath);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        USHORT fl = 0; int c = -1, r = -1, a = -1;
+        if (LampInfo(h, fl, c, r, a)) {
+            wchar_t nm[128] = {};
+            if (!HidD_GetProductString(h, nm, sizeof(nm))) wcscpy_s(nm, L"Lighting device");
+            NativeLamp nl; nl.path = det->DevicePath; nl.name = nm;
+            out.push_back(nl);
+        }
+        CloseHandle(h);
+    }
+    SetupDiDestroyDeviceInfoList(di);
+    return out;
+}
+
+static bool NativeApply(const std::wstring& path, COLORREF c) {
+    HANDLE h = OpenHidPath(path);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    USHORT fl = 0; int ci = -1, ri = -1, ni = -1;
+    bool ok = false;
+    if (LampInfo(h, fl, ci, ri, ni)) {
+        std::vector<BYTE> b(fl, 0);
+        b[0] = (BYTE)ci; b[1] = 0;                      // AutonomousMode = 0 -> the host (us) controls the lamps
+        HidD_SetFeature(h, b.data(), fl);
+        USHORT count = 0;
+        if (ni >= 0) {
+            std::vector<BYTE> q(fl, 0); q[0] = (BYTE)ni;
+            if (HidD_GetFeature(h, q.data(), fl)) count = (USHORT)(q[1] | (q[2] << 8));
+        }
+        if (!count) count = 1024;
+        std::fill(b.begin(), b.end(), (BYTE)0);
+        b[0] = (BYTE)ri;
+        b[1] = 1;                                       // LampUpdateComplete
+        b[2] = 0; b[3] = 0;                             // LampIdStart = 0
+        b[4] = (BYTE)((count - 1) & 0xFF); b[5] = (BYTE)((count - 1) >> 8);   // LampIdEnd
+        b[6] = GetRValue(c); b[7] = GetGValue(c); b[8] = GetBValue(c); b[9] = 255;
+        ok = HidD_SetFeature(h, b.data(), fl) != FALSE;
+    }
+    CloseHandle(h);
+    return ok;
+}
+
+static std::wstring ApplyColorCmd(const std::wstring& exe, const std::vector<int>& idxs, COLORREF c) {
+    wchar_t hex[8];
+    swprintf(hex, 8, L"%02X%02X%02X", GetRValue(c), GetGValue(c), GetBValue(c));
+    std::wstring dir = DirOf(exe);
+    DWORD code = 1;
+    for (int attempt = 0; attempt < 2; ++attempt) {       // 1st try: static mode; 2nd: keep the device's current mode
+        std::wstring cmd = L"\"" + exe + L"\"";
+        if (idxs.empty()) {
+            if (attempt == 0) cmd += L" --mode static";
+            cmd += L" --color "; cmd += hex;
+        } else {
+            for (int i : idxs) {
+                cmd += L" --device " + std::to_wstring(i);
+                if (attempt == 0) cmd += L" --mode static";
+                cmd += L" --color "; cmd += hex;
+            }
+        }
+        code = 1;
+        if (!RunProc(cmd, dir, nullptr, 30000, &code)) return L"Could not start OpenRGB. Check the path.";
+        if (code == 0) return L"Color command accepted by OpenRGB.";
+    }
+    return L"OpenRGB returned an error (code " + std::to_wstring(code) +
+           L"). Check that the device is supported and not locked by another RGB program.";
+}
+
+static void PostStatus(HWND h, const std::wstring& s) {
+    if (h) PostMessageW(h, WM_RGB_STATUS, 0, (LPARAM) new std::wstring(s));
+}
+static void DetectThread(HWND notify, std::wstring exe) {
+    auto* devs = new std::vector<Dev>();
+    for (auto& n : ScanNative()) {                         // 1) built-in standard, no extra software
+        Dev d; d.idx = -1; d.native = true; d.path = n.path; d.name = n.name; d.type = L"Windows Lighting";
+        devs->push_back(d);
+    }
+    int nativeCount = (int)devs->size();
+    if (!exe.empty()) {                                    // 2) optional: everything OpenRGB knows
+        std::string out; DWORD code = 0;
+        RunProc(L"\"" + exe + L"\" --list-devices", DirOf(exe), &out, 40000, &code);
+        for (auto& d : ParseDevs(out)) devs->push_back(d);
+    }
+    PostMessageW(notify, WM_RGB_DEVS, (WPARAM)nativeCount, (LPARAM)devs);
+}
+static void ApplyThread(HWND notify, std::wstring exe, std::vector<int> idxs, std::vector<std::wstring> natives,
+                        bool allViaOrgb, COLORREF c) {
+    std::wstring msg;
+    if (!natives.empty()) {
+        int okN = 0;
+        for (auto& p : natives) if (NativeApply(p, c)) ++okN;
+        msg += L"Windows Lighting devices updated: " + std::to_wstring(okN) + L"/" + std::to_wstring(natives.size()) + L". ";
+    }
+    if (!idxs.empty() || allViaOrgb) {
+        if (exe.empty()) msg += L"OpenRGB.exe path is not set.";
+        else msg += ApplyColorCmd(exe, idxs, c);
+    }
+    PostStatus(notify, msg);
+}
+static void StartupApplyThread(std::wstring exe, COLORREF c) {
+    Sleep(8000);                                           // let the devices finish waking up after boot
+    for (auto& n : ScanNative()) NativeApply(n.path, c);
+    if (exe.empty()) return;
+    std::string out; DWORD code = 0;
+    if (!RunProc(L"\"" + exe + L"\" --list-devices", DirOf(exe), &out, 40000, &code)) return;
+    std::vector<int> idxs;
+    for (auto& d : ParseDevs(out)) if (IsKbMouse(d.type)) idxs.push_back(d.idx);
+    if (!idxs.empty()) ApplyColorCmd(exe, idxs, c);
+}
+
+static HWND RCtl(HWND parent, const wchar_t* cls, const wchar_t* txt, DWORD style, int x, int y, int w, int h, int id, DWORD ex = 0) {
+    HWND c = CreateWindowExW(ex, cls, txt, WS_CHILD | WS_VISIBLE | style, x, y, w, h, parent, (HMENU)(INT_PTR)id, g_inst, nullptr);
+    SendMessageW(c, WM_SETFONT, (WPARAM)GetStockObject(DEFAULT_GUI_FONT), TRUE);
+    return c;
+}
+static bool ReadOrgbPath(std::wstring& exe) {
+    wchar_t b[MAX_PATH] = {};
+    GetWindowTextW(hrPath, b, MAX_PATH);
+    wcscpy_s(g_orgb, b); SaveRgbCfg();
+    exe = b;
+    return !exe.empty() && GetFileAttributesW(b) != INVALID_FILE_ATTRIBUTES;
+}
+
+static LRESULT CALLBACK RgbProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_CREATE: {
+        g_rgbWnd = h;
+        RCtl(h, L"STATIC", L"Devices that support the Windows lighting standard work directly. For other brands you can optionally use OpenRGB (free, openrgb.org).",
+             0, 16, 10, 360, 34, 0);
+        RCtl(h, L"STATIC", L"OpenRGB.exe location (optional):", 0, 16, 52, 300, 16, 0);
+        hrPath = RCtl(h, L"EDIT", g_orgb, ES_AUTOHSCROLL, 16, 70, 270, 22, 0, WS_EX_CLIENTEDGE);
+        RCtl(h, L"BUTTON", L"Browse...", BS_PUSHBUTTON, 294, 69, 82, 24, RID_BROWSE);
+        RCtl(h, L"BUTTON", L"Detect devices", BS_PUSHBUTTON, 16, 104, 150, 28, RID_DETECT);
+        hrList = RCtl(h, L"LISTBOX", L"", LBS_EXTENDEDSEL | LBS_NOTIFY | WS_VSCROLL, 16, 138, 360, 120, 0, WS_EX_CLIENTEDGE);
+        RCtl(h, L"STATIC", L"Color:", 0, 16, 276, 50, 18, 0);
+        hrSwatch = RCtl(h, L"STATIC", L"", WS_BORDER, 66, 270, 50, 26, 0);
+        RCtl(h, L"BUTTON", L"Pick color...", BS_PUSHBUTTON, 126, 270, 110, 26, RID_PICK);
+        RCtl(h, L"BUTTON", L"White",  BS_PUSHBUTTON, 16,  306, 66, 26, RID_WHITE);
+        RCtl(h, L"BUTTON", L"Red",    BS_PUSHBUTTON, 88,  306, 66, 26, RID_RED);
+        RCtl(h, L"BUTTON", L"Green",  BS_PUSHBUTTON, 160, 306, 66, 26, RID_GREEN);
+        RCtl(h, L"BUTTON", L"Blue",   BS_PUSHBUTTON, 232, 306, 66, 26, RID_BLUE);
+        RCtl(h, L"BUTTON", L"Purple", BS_PUSHBUTTON, 304, 306, 72, 26, RID_PURPLE);
+        hrStartup = RCtl(h, L"BUTTON", L"Apply this color to keyboard + mouse when the program starts", BS_AUTOCHECKBOX, 16, 342, 360, 22, RID_STARTUP);
+        SendMessageW(hrStartup, BM_SETCHECK, g_rgbStartup ? BST_CHECKED : BST_UNCHECKED, 0);
+        RCtl(h, L"BUTTON", L"Apply color to selected devices", BS_PUSHBUTTON, 16, 372, 360, 34, RID_APPLY);
+        hrStatus = RCtl(h, L"STATIC", L"Press \"Detect devices\" first. Keyboards and mice get selected automatically.", 0, 16, 414, 360, 48, 0);
+        SetRgbColor(g_rgb);
+        return 0;
+    }
+    case WM_CTLCOLORSTATIC:
+        if ((HWND)l == hrSwatch && g_swatchBrush) return (LRESULT)g_swatchBrush;
+        break;
+    case WM_COMMAND:
+        switch (LOWORD(w)) {
+        case RID_BROWSE: {
+            wchar_t f[MAX_PATH] = {};
+            OPENFILENAMEW o = {}; o.lStructSize = sizeof(o); o.hwndOwner = h;
+            o.lpstrFilter = L"OpenRGB.exe\0OpenRGB.exe\0All files\0*.*\0";
+            o.lpstrFile = f; o.nMaxFile = MAX_PATH; o.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+            if (GetOpenFileNameW(&o)) { SetWindowTextW(hrPath, f); wcscpy_s(g_orgb, f); SaveRgbCfg(); }
+            break;
+        }
+        case RID_DETECT: {
+            std::wstring exe;
+            bool haveExe = ReadOrgbPath(exe);
+            SetWindowTextW(hrStatus, L"Detecting devices... (can take a few seconds)");
+            std::thread(DetectThread, h, haveExe ? exe : std::wstring()).detach();
+            break;
+        }
+        case RID_PICK: {
+            static COLORREF custom[16] = {};
+            CHOOSECOLORW cc = {}; cc.lStructSize = sizeof(cc); cc.hwndOwner = h;
+            cc.rgbResult = g_rgb; cc.lpCustColors = custom; cc.Flags = CC_RGBINIT | CC_FULLOPEN;
+            if (ChooseColorW(&cc)) SetRgbColor(cc.rgbResult);
+            break;
+        }
+        case RID_WHITE:  SetRgbColor(RGB(255, 255, 255)); break;
+        case RID_RED:    SetRgbColor(RGB(255, 0, 0)); break;
+        case RID_GREEN:  SetRgbColor(RGB(0, 255, 0)); break;
+        case RID_BLUE:   SetRgbColor(RGB(0, 0, 255)); break;
+        case RID_PURPLE: SetRgbColor(RGB(160, 0, 255)); break;
+        case RID_STARTUP: g_rgbStartup = SendMessageW(hrStartup, BM_GETCHECK, 0, 0) == BST_CHECKED; SaveRgbCfg(); break;
+        case RID_APPLY: {
+            std::wstring exe;
+            bool haveExe = ReadOrgbPath(exe);
+            std::vector<int> idxs; std::vector<std::wstring> natives; bool all = false;
+            int cnt = (int)SendMessageW(hrList, LB_GETSELCOUNT, 0, 0);
+            if (cnt > 0) {
+                std::vector<int> sel((size_t)cnt);
+                SendMessageW(hrList, LB_GETSELITEMS, (WPARAM)cnt, (LPARAM)sel.data());
+                for (int s : sel) {
+                    if (s < 0 || (size_t)s >= g_devs.size()) continue;
+                    const Dev& d = g_devs[(size_t)s];
+                    if (d.native) natives.push_back(d.path); else idxs.push_back(d.idx);
+                }
+            } else if (!g_devs.empty()) {
+                SetWindowTextW(hrStatus, L"Select at least one device in the list.");
+                break;
+            } else if (haveExe) {
+                all = true;                                // no list: send to every device OpenRGB sees
+            } else {
+                SetWindowTextW(hrStatus, L"Press \"Detect devices\" first.");
+                break;
+            }
+            SetWindowTextW(hrStatus, L"Applying...");
+            std::thread(ApplyThread, h, haveExe ? exe : std::wstring(), idxs, natives, all, g_rgb).detach();
+            break;
+        }
+        }
+        return 0;
+    case WM_RGB_STATUS: {
+        auto* s = (std::wstring*)l;
+        SetWindowTextW(hrStatus, s->c_str());
+        delete s;
+        return 0;
+    }
+    case WM_RGB_DEVS: {
+        auto* v = (std::vector<Dev>*)l;
+        g_devs = *v; delete v;
+        SendMessageW(hrList, LB_RESETCONTENT, 0, 0);
+        for (size_t i = 0; i < g_devs.size(); ++i) {
+            std::wstring t = std::to_wstring(g_devs[i].idx) + L" - " + g_devs[i].name;
+            if (!g_devs[i].type.empty()) t += L"  (" + g_devs[i].type + L")";
+            SendMessageW(hrList, LB_ADDSTRING, 0, (LPARAM)t.c_str());
+            if (g_devs[i].native || IsKbMouse(g_devs[i].type)) SendMessageW(hrList, LB_SETSEL, TRUE, (LPARAM)i);
+        }
+        if (g_devs.empty())
+            SetWindowTextW(hrStatus, L"No device found. Your keyboard/mouse does not use the Windows lighting standard, "
+                                     L"and OpenRGB is not set up (or does not know it). Tell the developer the exact brand and model "
+                                     L"to add direct support for it.");
+        else
+            SetWindowTextW(hrStatus, L"Devices found and selected. Pick a color, then press Apply.");
+        return 0;
+    }
+    case WM_CLOSE: ShowWindow(h, SW_HIDE); return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static void ShowRgbWindow() {
+    if (g_rgbWnd) { ShowWindow(g_rgbWnd, SW_SHOW); SetForegroundWindow(g_rgbWnd); return; }
+    HWND h = CreateWindowExW(0, L"MBRgb", L"RGB Lighting", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+                             CW_USEDEFAULT, CW_USEDEFAULT, 410, 520, nullptr, nullptr, g_inst, nullptr);
+    if (h) { ShowWindow(h, SW_SHOW); SetForegroundWindow(h); }
+}
+
 // ------------------------------------------------------------------ main UI
-enum { ID_ENABLE = 1, ID_STR, ID_QUAL, ID_RATE, ID_AUTO, ID_PAUSE, ID_FOCUS, ID_FG, IDM_SHOW = 100, IDM_TOGGLE, IDM_EXIT, HK_TOGGLE = 1 };
+enum { ID_ENABLE = 1, ID_STR, ID_QUAL, ID_RATE, ID_AUTO, ID_PAUSE, ID_FOCUS, ID_FG, ID_BTYPE, ID_RGB, IDM_SHOW = 100, IDM_TOGGLE, IDM_EXIT, HK_TOGGLE = 1 };
 static const UINT WM_TRAY = WM_APP + 1;
-static HWND hEnable, hStr, hStrLbl, hQual, hRate, hAuto, hPause, hFocus, hFg, hFgLbl;
+static HWND hEnable, hStr, hStrLbl, hQual, hRate, hAuto, hPause, hFocus, hFg, hFgLbl, hBType;
 static NOTIFYICONDATAW g_nid;
 
 static HWND Ctl(const wchar_t* cls, const wchar_t* txt, DWORD style, int x, int y, int w, int h, int id, DWORD ex = 0) {
@@ -733,6 +1238,12 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         SendMessageW(hFocus, BM_SETCHECK, g.focusOnly ? BST_CHECKED : BST_UNCHECKED, 0);
         hPause = Ctl(L"BUTTON", L"Pause automatically in fullscreen games (zero cost)", BS_AUTOCHECKBOX, 16, 336, 320, 22, ID_PAUSE);
         SendMessageW(hPause, BM_SETCHECK, g.autoPause ? BST_CHECKED : BST_UNCHECKED, 0);
+        Ctl(L"STATIC", L"Blur type:", 0, 16, 368, 300, 18, 0);
+        hBType = Ctl(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, 16, 388, 314, 120, ID_BTYPE);
+        SendMessageW(hBType, CB_ADDSTRING, 0, (LPARAM)L"Motion vectors - instant, no lag (recommended)");
+        SendMessageW(hBType, CB_ADDSTRING, 0, (LPARAM)L"Accumulation - ghost trails (old, adds lag)");
+        SendMessageW(hBType, CB_SETCURSEL, g.blurMode.load(), 0);
+        Ctl(L"BUTTON", L"RGB lighting (keyboard / mouse)...", BS_PUSHBUTTON, 16, 424, 314, 30, ID_RGB);
         UpdateStrLabel(); UpdateFgLabel(); SyncUI();
 
         memset(&g_nid, 0, sizeof(g_nid));
@@ -762,6 +1273,10 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             break;
         case ID_RATE:
             if (HIWORD(w) == CBN_SELCHANGE) { g.rate = (int)SendMessageW(hRate, CB_GETCURSEL, 0, 0) + 1; SaveCfg(); }
+            break;
+        case ID_RGB: ShowRgbWindow(); break;
+        case ID_BTYPE:
+            if (HIWORD(w) == CBN_SELCHANGE) { g.blurMode = (int)SendMessageW(hBType, CB_GETCURSEL, 0, 0); SaveCfg(); }
             break;
         case ID_AUTO: SetAuto(SendMessageW(hAuto, BM_GETCHECK, 0, 0) == BST_CHECKED); break;
         case ID_FOCUS: g.focusOnly = SendMessageW(hFocus, BM_GETCHECK, 0, 0) == BST_CHECKED; SaveCfg(); break;
@@ -812,10 +1327,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     RegisterClassW(&wc);
+    LoadRgbCfg();
+    WNDCLASSW wr = wc;
+    wr.lpfnWndProc = RgbProc; wr.lpszClassName = L"MBRgb";
+    RegisterClassW(&wr);
     HWND h = CreateWindowExW(0, L"MBMain", L"Motion Blur + Frame Gen",
                              WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                             CW_USEDEFAULT, CW_USEDEFAULT, 360, 420, nullptr, nullptr, inst, nullptr);
+                             CW_USEDEFAULT, CW_USEDEFAULT, 360, 525, nullptr, nullptr, inst, nullptr);
     ShowWindow(h, SW_SHOW);
+    if (g_rgbStartup) {
+        bool haveExe = g_orgb[0] && GetFileAttributesW(g_orgb) != INVALID_FILE_ATTRIBUTES;
+        std::thread(StartupApplyThread, haveExe ? std::wstring(g_orgb) : std::wstring(), g_rgb).detach();
+    }
 
     std::thread rt(RenderThread);
     MSG m;
